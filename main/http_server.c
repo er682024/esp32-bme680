@@ -6,6 +6,8 @@
 #include "http_server.h"
 #include "thermostat.h"
 #include "pressure.h"
+#include "air_quality.h"
+#include "comfort.h"
 #include <sys/time.h>
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -136,7 +138,7 @@ static esp_err_t favicon_handler(httpd_req_t *req) {
 /* ------------------------------------------------------------------ */
 
 static esp_err_t data_handler(httpd_req_t *req) {
-    char json[1024];
+    char json[1950];
 
     float    t, h, p;
     uint32_t g;
@@ -162,6 +164,7 @@ static esp_err_t data_handler(httpd_req_t *req) {
     const char *tlabel  = thermostat_get_label(cur_h, cur_m);
     bool        heating = thermostat_update(t, cur_h, cur_m);
     const char *stato   = heating ? "FREDDO" : "CALDO";
+    thermo_mode_t mode  = thermostat_get_mode();
 
     char target_str[16];
     if (isnan(target)) snprintf(target_str, sizeof(target_str), "null");
@@ -170,6 +173,34 @@ static esp_err_t data_handler(httpd_req_t *req) {
     /* Pressione — pressure_update() viene chiamato in sensor_task;
        qui leggiamo solo l'ultimo stato calcolato. */
     pres_info_t pi = pressure_get_info();
+
+    /* Qualità aria */
+    air_quality_t aq = air_quality_get();
+
+    /* Comfort termico */
+    comfort_t co = comfort_compute(t, h, (int)ti.tm_mon + 1);
+
+    /* WiFi RSSI e canale */
+    wifi_ap_record_t ap_info = {0};
+    int8_t  rssi    = 0;
+    uint8_t channel = 0;
+    char    bssid_str[18] = "--";
+    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+        rssi    = ap_info.rssi;
+        channel = ap_info.primary;
+        snprintf(bssid_str, sizeof(bssid_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 ap_info.bssid[0], ap_info.bssid[1], ap_info.bssid[2],
+                 ap_info.bssid[3], ap_info.bssid[4], ap_info.bssid[5]);
+    }
+
+    /* Qualità segnale da RSSI */
+    const char *rssi_label;
+    const char *rssi_icon;
+    if      (rssi >= -50) { rssi_label = "Ottimo";   rssi_icon = "\U0001F4F6"; }
+    else if (rssi >= -65) { rssi_label = "Buono";    rssi_icon = "\U0001F4F6"; }
+    else if (rssi >= -75) { rssi_label = "Discreto"; rssi_icon = "\U0001F4F5"; }
+    else if (rssi >= -85) { rssi_label = "Scarso";   rssi_icon = "\U0001F4F5"; }
+    else                  { rssi_label = "Pessimo";  rssi_icon = "⚠️"; }
 
     snprintf(json, sizeof(json),
         "{"
@@ -182,7 +213,8 @@ static esp_err_t data_handler(httpd_req_t *req) {
           "\"label\":\"%s\","
           "\"target\":%s,"
           "\"stato\":\"%s\","
-          "\"heating\":%s},"
+          "\"heating\":%s,"
+          "\"mode\":\"%s\"},"
         "\"pressure_info\":{"
           "\"qnh\":%.2f,"
           "\"delta3h\":%.2f,"
@@ -190,17 +222,70 @@ static esp_err_t data_handler(httpd_req_t *req) {
           "\"state_icon\":\"%s\","
           "\"trend\":\"%s\","
           "\"trend_icon\":\"%s\","
-          "\"altitude\":%d}"
+          "\"altitude\":%d,"
+          "\"zambretti\":{"
+            "\"letter\":\"%c\","
+            "\"forecast\":\"%s\","
+            "\"icon\":\"%s\","
+            "\"reliability\":%d,"
+            "\"valid\":%s}},"
+        "\"air_quality\":{"
+          "\"iaq\":%.1f,"
+          "\"level\":\"%s\","
+          "\"level_icon\":\"%s\","
+          "\"color\":\"%s\","
+          "\"gas_raw\":%.0f,"
+          "\"baseline\":%.0f,"
+          "\"calibrated\":%s,"
+          "\"warmup_pct\":%d},"
+        "\"comfort\":{"
+          "\"heat_index\":%.1f,"
+          "\"dew_point\":%.1f,"
+          "\"abs_humidity\":%.1f,"
+          "\"thom\":%.1f,"
+          "\"thom_str\":\"%s\","
+          "\"thom_icon\":\"%s\","
+          "\"thom_note\":\"%s\","
+          "\"level\":\"%s\","
+          "\"level_icon\":\"%s\","
+          "\"color\":\"%s\","
+          "\"condensa_str\":\"%s\","
+          "\"condensa_icon\":\"%s\"},"
+        "\"wifi\":{"
+          "\"rssi\":%d,"
+          "\"channel\":%d,"
+          "\"bssid\":\"%s\","
+          "\"label\":\"%s\","
+          "\"icon\":\"%s\"}"
         "}",
         ts, t, h, p, (unsigned)g,
         tlabel, target_str, stato, heating ? "true" : "false",
+        mode == THERMO_MODE_MANUAL ? "manual" : "auto",
         pi.qnh,
         pi.delta3h,
         pi.state_str  ? pi.state_str  : "--",
         pi.state_icon ? pi.state_icon : "",
         pi.trend_str  ? pi.trend_str  : "--",
         pi.trend_icon ? pi.trend_icon : "",
-        pressure_get_altitude());
+        pressure_get_altitude(),
+        pi.zambretti.valid ? pi.zambretti.letter : '?',
+        pi.zambretti.valid ? pi.zambretti.forecast : "In attesa dati...",
+        pi.zambretti.valid ? pi.zambretti.icon : "",
+        pi.zambretti.reliability,
+        pi.zambretti.valid ? "true" : "false",
+        aq.iaq,
+        aq.level_str  ? aq.level_str  : "--",
+        aq.level_icon ? aq.level_icon : "",
+        aq.color_hex  ? aq.color_hex  : "#484f58",
+        aq.gas_raw,
+        aq.gas_baseline,
+        aq.calibrated ? "true" : "false",
+        aq.warmup_pct,
+        co.heat_index, co.dew_point, co.abs_humidity,
+        co.thom_index, co.thom_str, co.thom_icon, co.thom_note,
+        co.comfort_str, co.comfort_icon, co.comfort_color,
+        co.condensa_str, co.condensa_icon,
+        rssi, channel, bssid_str, rssi_label, rssi_icon);
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -256,6 +341,70 @@ static const char *HTML_MONITOR =
 "font-weight:bold;text-transform:uppercase}"
 "#thermo-panel .tp-relay.on{background:#1a3a1a;color:#3fb950;border:1px solid #3fb950}"
 "#thermo-panel .tp-relay.off{background:#2d2d2d;color:#484f58;border:1px solid #30363d}"
+"#thermo-panel .tp-btns{display:flex;flex-direction:column;align-items:flex-end;gap:0.4rem}"
+".btn-mode{font-size:0.72rem;padding:0.25rem 0.7rem;border-radius:6px;cursor:pointer;"
+"font-weight:bold;text-transform:uppercase;border:1px solid #58a6ff;background:#1a2233;color:#58a6ff}"
+".btn-mode:hover{background:#58a6ff;color:#0d1117}"
+".btn-mode.manual{border-color:#d29922;background:#2a2010;color:#d29922}"
+".btn-mode.manual:hover{background:#d29922;color:#0d1117}"
+".btn-relay-on{font-size:0.72rem;padding:0.25rem 0.7rem;border-radius:6px;cursor:pointer;"
+"font-weight:bold;border:1px solid #3fb950;background:#1a3a1a;color:#3fb950}"
+".btn-relay-on:hover{background:#3fb950;color:#0d1117}"
+".btn-relay-off{font-size:0.72rem;padding:0.25rem 0.7rem;border-radius:6px;cursor:pointer;"
+"font-weight:bold;border:1px solid #f85149;background:#3a1a1a;color:#f85149}"
+".btn-relay-off:hover{background:#f85149;color:#fff}"
+"#iaq-panel{width:100%;max-width:480px;margin-top:1.2rem;"
+"background:#161b22;border:1px solid #30363d;border-radius:14px;padding:1.2rem 1.4rem}"
+"#iaq-panel .iaq-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem}"
+"#iaq-panel .iaq-title{font-size:0.75rem;color:#8b949e;text-transform:uppercase;letter-spacing:1px}"
+"#iaq-panel .iaq-badge{font-size:0.75rem;font-weight:bold;padding:0.2rem 0.7rem;border-radius:20px;border:1px solid currentColor}"
+"#iaq-panel .iaq-value{font-size:3rem;font-weight:bold;text-align:center;line-height:1.1}"
+"#iaq-panel .iaq-level{text-align:center;font-size:1rem;margin-bottom:0.6rem}"
+"#iaq-panel .iaq-bar-wrap{background:#21262d;border-radius:6px;height:8px;margin:0.4rem 0}"
+"#iaq-panel .iaq-bar{height:8px;border-radius:6px;transition:width .8s,background .8s}"
+"#iaq-panel .iaq-labels{display:flex;justify-content:space-between;font-size:0.62rem;color:#484f58}"
+"#iaq-panel .iaq-detail{display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.4rem;"
+"margin-top:0.8rem;padding-top:0.8rem;border-top:1px solid #21262d;font-size:0.78rem;color:#8b949e}"
+"#iaq-panel .iaq-detail .d-item{display:flex;flex-direction:column;align-items:center;gap:0.1rem}"
+"#iaq-panel .iaq-detail .d-val{font-size:0.95rem;font-weight:bold;color:#e6edf3}"
+"#iaq-panel .iaq-detail .d-lbl{font-size:0.65rem;text-transform:uppercase;letter-spacing:0.5px}"
+"#iaq-warmup{text-align:center;font-size:0.78rem;color:#8b949e;margin-top:0.5rem}"
+"#wifi-panel{width:100%;max-width:480px;margin-top:1.2rem;"
+"background:#161b22;border:1px solid #30363d;border-radius:14px;padding:1.2rem 1.4rem}"
+"#wifi-panel .wifi-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:0.8rem}"
+"#wifi-panel .wifi-title{font-size:0.75rem;color:#8b949e;text-transform:uppercase;letter-spacing:1px}"
+"#wifi-panel .wifi-badge{font-size:0.75rem;font-weight:bold;padding:0.2rem 0.7rem;border-radius:20px;border:1px solid currentColor}"
+"#wifi-panel .wifi-rssi{font-size:2.8rem;font-weight:bold;text-align:center;color:#58a6ff}"
+"#wifi-panel .wifi-unit{text-align:center;font-size:0.8rem;color:#8b949e;margin-bottom:0.4rem}"
+"#wifi-panel .wifi-bar-wrap{background:#21262d;border-radius:6px;height:8px;margin:0.4rem 0}"
+"#wifi-panel .wifi-bar{height:8px;border-radius:6px;transition:width .8s,background .8s}"
+"#wifi-panel .wifi-detail{display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.4rem;"
+"margin-top:0.8rem;padding-top:0.8rem;border-top:1px solid #21262d}"
+"#wifi-panel .wifi-detail .d-item{display:flex;flex-direction:column;align-items:center;gap:0.1rem}"
+"#wifi-panel .wifi-detail .d-val{font-size:0.9rem;font-weight:bold;color:#e6edf3}"
+"#wifi-panel .wifi-detail .d-lbl{font-size:0.65rem;color:#8b949e;text-transform:uppercase;letter-spacing:0.5px}"
+"#comfort-panel{width:100%;max-width:480px;margin-top:1.2rem;"
+"background:#161b22;border:1px solid #30363d;border-radius:14px;padding:1.2rem 1.4rem}"
+"#comfort-panel .cp-title{font-size:0.75rem;color:#8b949e;text-transform:uppercase;"
+"letter-spacing:1px;margin-bottom:0.8rem}"
+"#comfort-panel .cp-grid{display:grid;grid-template-columns:1fr 1fr;gap:0.8rem}"
+"#comfort-panel .cp-item{background:#0d1117;border-radius:10px;padding:0.7rem 0.9rem;"
+"display:flex;flex-direction:column;gap:0.2rem}"
+"#comfort-panel .cp-lbl{font-size:0.65rem;color:#8b949e;text-transform:uppercase;letter-spacing:0.5px}"
+"#comfort-panel .cp-val{font-size:1.1rem;font-weight:bold;color:#e6edf3}"
+"#comfort-panel .cp-sub{font-size:0.75rem;color:#8b949e}"
+"#zambretti-panel{width:100%;max-width:480px;margin-top:1.2rem;"
+"background:#161b22;border:1px solid #30363d;border-radius:14px;padding:1.2rem 1.4rem}"
+"#zambretti-panel .zp-header{display:flex;justify-content:space-between;align-items:center;"
+"margin-bottom:0.6rem}"
+"#zambretti-panel .zp-title{font-size:0.75rem;color:#8b949e;text-transform:uppercase;letter-spacing:1px}"
+"#zambretti-panel .zp-letter{font-size:2rem;font-weight:bold;color:#79c0ff;"
+"width:2.4rem;height:2.4rem;display:flex;align-items:center;justify-content:center;"
+"background:#1a2233;border-radius:8px;border:1px solid #58a6ff}"
+"#zambretti-panel .zp-forecast{font-size:1.1rem;font-weight:600;color:#e6edf3;margin-bottom:0.6rem}"
+"#zambretti-panel .zp-footer{display:flex;justify-content:space-between;align-items:center}"
+"#zambretti-panel .zp-rel{font-size:0.75rem;color:#8b949e}"
+"#zambretti-panel .zp-note{font-size:0.68rem;color:#484f58;font-style:italic}"
 "</style></head><body>"
 "<h1>&#x1F4E1; BME680 Monitor</h1>"
 "<nav>"
@@ -271,12 +420,16 @@ static const char *HTML_MONITOR =
 "    <span class='label'>Temperatura</span>"
 "    <span class='value' id='v-temp'>--.-</span>"
 "    <span class='unit'>&deg;C</span>"
+"    <span class='sublabel' id='v-heat-index' style='color:#ff7b72'></span>"
+"    <span class='sublabel' id='v-comfort-temp'></span>"
 "  </div>"
 "  <div class='card' id='hum'>"
 "    <span class='icon'>&#x1F4A7;</span>"
 "    <span class='label'>Umidità</span>"
 "    <span class='value' id='v-hum'>--.-</span>"
 "    <span class='unit'>%</span>"
+"    <span class='sublabel' id='v-dew-point'></span>"
+"    <span class='sublabel' id='v-abs-hum'></span>"
 "  </div>"
 "  <div class='card' id='pres'>"
 "    <span class='icon' id='p-icon'>&#x1F30D;</span>"
@@ -286,6 +439,7 @@ static const char *HTML_MONITOR =
 "    <span class='sublabel' id='p-state'>--</span>"
 "    <span class='sublabel' id='p-trend'>--</span>"
 "    <span class='sublabel' id='p-qnh' style='color:#484f58'></span>"
+"    <span class='sublabel' id='p-zambretti' style='color:#79c0ff'></span>"
 "  </div>"
 "  <div class='card' id='gas'>"
 "    <span class='icon'>&#x1F32C;</span>"
@@ -300,7 +454,77 @@ static const char *HTML_MONITOR =
 "    <span class='tp-target' id='tp-target'>Target: --.- &deg;C</span>"
 "  </div>"
 "  <span class='tp-stato' id='tp-stato'>--</span>"
-"  <span class='tp-relay off' id='tp-relay'>relay off</span>"
+"  <div class='tp-btns'>"
+"    <span class='tp-relay off' id='tp-relay'>relay off</span>"
+"    <button class='btn-mode' id='btn-mode' onclick='toggleMode()'>Manuale</button>"
+"    <button class='btn-relay-on' id='btn-relay-on' style='display:none' onclick='setRelay(true)'>&#x1F525; Accendi</button>"
+"    <button class='btn-relay-off' id='btn-relay-off' style='display:none' onclick='setRelay(false)'>&#x2744; Spegni</button>"
+"  </div>"
+"</div>"
+"<div id='iaq-panel'>"
+"  <div class='iaq-header'>"
+"    <span class='iaq-title'>&#x1F32C;&#xFE0F; Qualit&agrave; Aria (IAQ)</span>"
+"    <span class='iaq-badge' id='iaq-badge' style='color:#484f58'>--</span>"
+"  </div>"
+"  <div class='iaq-value' id='iaq-value' style='color:#484f58'>---</div>"
+"  <div class='iaq-level' id='iaq-level'>Calibrazione in corso...</div>"
+"  <div class='iaq-bar-wrap'><div class='iaq-bar' id='iaq-bar' style='width:0%;background:#484f58'></div></div>"
+"  <div class='iaq-labels'><span>Ottima</span><span>Buona</span><span>Discreta</span><span>Scarsa</span><span>Pessima</span></div>"
+"  <div class='iaq-detail'>"
+"    <div class='d-item'><span class='d-val' id='iaq-gas-raw'>---</span><span class='d-lbl'>Gas (&Omega;)</span></div>"
+"    <div class='d-item'><span class='d-val' id='iaq-baseline'>---</span><span class='d-lbl'>Baseline (&Omega;)</span></div>"
+"    <div class='d-item'><span class='d-val' id='iaq-calibrated'>--</span><span class='d-lbl'>Stato</span></div>"
+"  </div>"
+"  <div id='iaq-warmup'></div>"
+"</div>"
+"<div id='wifi-panel'>"
+"  <div class='wifi-header'>"
+"    <span class='wifi-title'>&#x1F4F6; Segnale WiFi</span>"
+"    <span class='wifi-badge' id='wifi-badge' style='color:#58a6ff'>--</span>"
+"  </div>"
+"  <div class='wifi-rssi' id='wifi-rssi'>---</div>"
+"  <div class='wifi-unit'>dBm</div>"
+"  <div class='wifi-bar-wrap'><div class='wifi-bar' id='wifi-bar' style='width:0%;background:#484f58'></div></div>"
+"  <div class='wifi-detail'>"
+"    <div class='d-item'><span class='d-val' id='wifi-ch'>--</span><span class='d-lbl'>Canale</span></div>"
+"    <div class='d-item'><span class='d-val' id='wifi-bssid'>--</span><span class='d-lbl'>BSSID</span></div>"
+"  </div>"
+"</div>"
+"<div id='comfort-panel'>"
+"  <div class='cp-title'>&#x1F9EC; Comfort Termico</div>"
+"  <div class='cp-grid'>"
+"    <div class='cp-item'>"
+"      <span class='cp-lbl'>Temp. percepita</span>"
+"      <span class='cp-val' id='cp-hi'>--.-&deg;C</span>"
+"      <span class='cp-sub'>Heat Index</span>"
+"    </div>"
+"    <div class='cp-item'>"
+"      <span class='cp-lbl'>Punto di rugiada</span>"
+"      <span class='cp-val' id='cp-dp'>--.-&deg;C</span>"
+"      <span class='cp-sub' id='cp-condensa'>--</span>"
+"    </div>"
+"    <div class='cp-item'>"
+"      <span class='cp-lbl'>Indice Thom</span>"
+"      <span class='cp-val' id='cp-thom'>--.-</span>"
+"      <span class='cp-sub' id='cp-thom-str'>--</span>"
+"    </div>"
+"    <div class='cp-item'>"
+"      <span class='cp-lbl'>Umidit&agrave; assoluta</span>"
+"      <span class='cp-val' id='cp-ah'>-- g/m&sup3;</span>"
+"      <span class='cp-sub' id='cp-comfort'>--</span>"
+"    </div>"
+"  </div>"
+"</div>"
+"<div id='zambretti-panel'>"
+"  <div class='zp-header'>"
+"    <span class='zp-title'>&#x1F52E; Previsione Zambretti</span>"
+"    <span class='zp-letter' id='zp-letter'>?</span>"
+"  </div>"
+"  <div class='zp-forecast' id='zp-forecast'>In attesa dati...</div>"
+"  <div class='zp-footer'>"
+"    <span class='zp-rel' id='zp-rel'></span>"
+"    <span class='zp-note'>previsione ~12h</span>"
+"  </div>"
 "</div>"
 "<div class='status' id='status'>Connessione...</div>"
 "<script>"
@@ -312,6 +536,22 @@ static const char *HTML_MONITOR =
 "    document.getElementById('clock').textContent  =d.time;"
 "    document.getElementById('v-temp').textContent =d.temperature.toFixed(1);"
 "    document.getElementById('v-hum').textContent  =d.humidity.toFixed(1);"
+"    if(d.comfort){"
+"      const co=d.comfort;"
+"      document.getElementById('v-heat-index').textContent='Percepita: '+co.heat_index.toFixed(1)+'\u00B0C';"
+"      document.getElementById('v-comfort-temp').textContent=co.level_icon+' '+co.level;"
+"      document.getElementById('v-dew-point').textContent='Rugiada: '+co.dew_point.toFixed(1)+'\u00B0C';"
+"      document.getElementById('v-abs-hum').textContent=co.abs_humidity.toFixed(1)+' g/m\u00B3';"
+"      document.getElementById('cp-hi').innerHTML=co.heat_index.toFixed(1)+'&deg;C';"
+"      document.getElementById('cp-dp').innerHTML=co.dew_point.toFixed(1)+'&deg;C';"
+"      document.getElementById('cp-condensa').textContent=co.condensa_icon+' '+co.condensa_str;"
+"      document.getElementById('cp-thom').textContent=co.thom.toFixed(1);"
+"      document.getElementById('cp-thom-str').textContent=co.thom_icon+' '+co.thom_str+(co.thom_note?' \u2014 '+co.thom_note:'');"
+"      document.getElementById('cp-ah').textContent=co.abs_humidity.toFixed(1)+' g/m\u00B3';"
+"      document.getElementById('cp-comfort').textContent=co.level_icon+' '+co.level;"
+"      document.getElementById('cp-hi').style.color=co.color;"
+"      document.getElementById('cp-thom').style.color=co.color;"
+"    }"
 "    document.getElementById('v-pres').textContent =d.pressure.toFixed(1);"
 "    document.getElementById('v-gas').textContent  =d.gas;"
 "    document.getElementById('status').textContent ='Aggiornato: '+new Date().toLocaleTimeString();"
@@ -323,24 +563,86 @@ static const char *HTML_MONITOR =
 "      document.getElementById('p-trend').textContent     =pe.trend+(pe.delta3h!==0?' ('+(pe.delta3h>0?'+':'')+pe.delta3h.toFixed(1)+' hPa/3h)':'');"
 "      document.getElementById('p-trend-icon').textContent=pe.trend_icon||'';"
 "      document.getElementById('p-qnh').textContent       =pe.altitude>0?'QNH '+pe.qnh.toFixed(1)+' hPa':'';"
+"      if(pe.zambretti&&pe.zambretti.valid){"
+"        const z=pe.zambretti;"
+"        const relCol=z.reliability>=60?'#3fb950':z.reliability>=35?'#d29922':'#f85149';"
+"        document.getElementById('p-zambretti').textContent=z.icon+' '+z.forecast;"
+"        document.getElementById('zp-letter').textContent  =z.letter;"
+"        document.getElementById('zp-forecast').textContent=z.icon+' '+z.forecast;"
+"        document.getElementById('zp-rel').innerHTML="
+"          'Affidabilit\u00E0: <span style=\"color:'+relCol+';font-weight:bold\">'+z.reliability+'%</span>';"
+"      } else {"
+"        document.getElementById('p-zambretti').textContent='\u23F3 Attendere dati...';"
+"        document.getElementById('zp-forecast').textContent='\u23F3 In attesa del primo campione...';"
+"        document.getElementById('zp-rel').textContent='';"
+"      }"
 "    }"
 /* termostato */
 "    const th=d.thermo;"
 "    document.getElementById('tp-fascia').textContent=th.label;"
 "    document.getElementById('tp-target').innerHTML="
-"      th.target!==null?'Target: '+th.target.toFixed(1)+' &deg;C':'Target: --';"
+"      th.target!==null?'Target: '+th.target.toFixed(1)+' \u00B0C':'Target: --';"
 "    const sEl=document.getElementById('tp-stato');"
-"    if(th.stato==='FREDDO'){sEl.textContent='\\u2744\\uFE0F FREDDO';sEl.className='tp-stato freddo';}"
-"    else{sEl.textContent='\\uD83D\\uDD25 CALDO';sEl.className='tp-stato caldo';}"
+"    if(th.stato==='FREDDO'){sEl.textContent='\u2744 FREDDO';sEl.className='tp-stato freddo';}"
+"    else{sEl.textContent='🔥 CALDO';sEl.className='tp-stato caldo';}"
 "    const rEl=document.getElementById('tp-relay');"
 "    rEl.textContent=th.heating?'relay on':'relay off';"
 "    rEl.className='tp-relay '+(th.heating?'on':'off');"
+"    const isManual=th.mode==='manual';"
+"    const btnMode=document.getElementById('btn-mode');"
+"    btnMode.textContent=isManual?'\u2699\uFE0F Automatico':'\u270F\uFE0F Manuale';"
+"    btnMode.className='btn-mode'+(isManual?' manual':'');"
+"    document.getElementById('btn-relay-on').style.display =isManual?'':'none';"
+"    document.getElementById('btn-relay-off').style.display=isManual?'':'none';"
+/* IAQ */
+"    if(d.air_quality){"
+"      const aq=d.air_quality;"
+"      const col=aq.color||'#484f58';"
+"      document.getElementById('iaq-value').textContent =aq.calibrated?aq.iaq.toFixed(0):'---';"
+"      document.getElementById('iaq-value').style.color =col;"
+"      document.getElementById('iaq-badge').textContent =aq.level_icon+' '+aq.level;"
+"      document.getElementById('iaq-badge').style.color =col;"
+"      document.getElementById('iaq-level').textContent =aq.calibrated?aq.level:'Calibrazione...';"
+"      document.getElementById('iaq-bar').style.width   =(aq.iaq/500*100).toFixed(1)+'%';"
+"      document.getElementById('iaq-bar').style.background=col;"
+"      document.getElementById('iaq-gas-raw').textContent =aq.gas_raw>0?(aq.gas_raw/1000).toFixed(1)+'k':'--';"
+"      document.getElementById('iaq-baseline').textContent=aq.baseline>0?(aq.baseline/1000).toFixed(1)+'k':'--';"
+"      document.getElementById('iaq-calibrated').textContent=aq.calibrated?'\u2705 Calibrato':'\u23F3 Warm-up';"
+"      document.getElementById('iaq-warmup').textContent=aq.calibrated?'':('Burn-in: '+aq.warmup_pct+'%');"
+"    }"
+/* WiFi */
+"    if(d.wifi){"
+"      const wf=d.wifi;"
+"      const rssiPct=Math.min(100,Math.max(0,(wf.rssi+100)*2));"
+"      const col=wf.rssi>=-65?'#3fb950':wf.rssi>=-75?'#d29922':wf.rssi>=-85?'#e3700a':'#f85149';"
+"      document.getElementById('wifi-rssi').textContent=wf.rssi;"
+"      document.getElementById('wifi-rssi').style.color=col;"
+"      document.getElementById('wifi-badge').textContent=wf.icon+' '+wf.label;"
+"      document.getElementById('wifi-badge').style.color=col;"
+"      document.getElementById('wifi-bar').style.width=rssiPct+'%';"
+"      document.getElementById('wifi-bar').style.background=col;"
+"      document.getElementById('wifi-ch').textContent=wf.channel;"
+"      document.getElementById('wifi-bssid').textContent=wf.bssid;"
+"    }"
 "  }catch(e){"
-"    document.getElementById('status').textContent='Errore connessione th';"
+"    document.getElementById('status').textContent='Errore connessione';"
 "  }"
 "}"
 "fetchData();"
 "setInterval(fetchData,2000);"
+"async function toggleMode(){"
+"  const cur=document.getElementById('btn-mode').classList.contains('manual');"
+"  await fetch('/api/thermo/mode',{method:'POST',"
+"    headers:{'Content-Type':'application/json'},"
+"    body:JSON.stringify({mode:cur?'auto':'manual'})});"
+"  fetchData();"
+"}"
+"async function setRelay(on){"
+"  await fetch('/api/thermo/relay',{method:'POST',"
+"    headers:{'Content-Type':'application/json'},"
+"    body:JSON.stringify({relay:on})});"
+"  fetchData();"
+"}"
 "</script>"
 "</body></html>";
 
@@ -1057,6 +1359,92 @@ static esp_err_t api_schedule_post_handler(httpd_req_t *req) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  GET /air  (JSON qualità aria dedicato)                             */
+/* ------------------------------------------------------------------ */
+
+static esp_err_t air_handler(httpd_req_t *req) {
+    air_quality_t aq = air_quality_get();
+
+    char json[256];
+    snprintf(json, sizeof(json),
+        "{"
+        "\"iaq\":%.1f,"
+        "\"level\":\"%s\","
+        "\"level_icon\":\"%s\","
+        "\"color\":\"%s\","
+        "\"gas_raw\":%.0f,"
+        "\"baseline\":%.0f,"
+        "\"calibrated\":%s,"
+        "\"warmup_pct\":%d"
+        "}",
+        aq.iaq,
+        aq.level_str  ? aq.level_str  : "--",
+        aq.level_icon ? aq.level_icon : "",
+        aq.color_hex  ? aq.color_hex  : "#484f58",
+        aq.gas_raw,
+        aq.gas_baseline,
+        aq.calibrated ? "true" : "false",
+        aq.warmup_pct);
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_send(req, json, -1);
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  POST /api/thermo/mode   {"mode":"auto"|"manual"}                   */
+/*  POST /api/thermo/relay  {"relay":true|false}                       */
+/* ------------------------------------------------------------------ */
+
+static esp_err_t api_thermo_mode_handler(httpd_req_t *req) {
+    if (!check_auth(req)) return ESP_OK;
+
+    char body[32] = {0};
+    int len = httpd_req_recv(req, body, sizeof(body) - 1);
+    if (len <= 0) { httpd_resp_send_500(req); return ESP_FAIL; }
+    body[len] = '\0';
+
+    if (strstr(body, "\"manual\"")) {
+        thermostat_set_mode(THERMO_MODE_MANUAL);
+    } else if (strstr(body, "\"auto\"")) {
+        thermostat_set_mode(THERMO_MODE_AUTO);
+    } else {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "mode non valido");
+        return ESP_FAIL;
+    }
+
+    httpd_resp_sendstr(req, "OK");
+    return ESP_OK;
+}
+
+static esp_err_t api_thermo_relay_handler(httpd_req_t *req) {
+    if (!check_auth(req)) return ESP_OK;
+
+    if (thermostat_get_mode() != THERMO_MODE_MANUAL) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "non in modalita manuale");
+        return ESP_FAIL;
+    }
+
+    char body[24] = {0};
+    int len = httpd_req_recv(req, body, sizeof(body) - 1);
+    if (len <= 0) { httpd_resp_send_500(req); return ESP_FAIL; }
+    body[len] = '\0';
+
+    if (strstr(body, "\"relay\":true") || strstr(body, "\"relay\": true")) {
+        thermostat_set_manual_relay(true);
+    } else if (strstr(body, "\"relay\":false") || strstr(body, "\"relay\": false")) {
+        thermostat_set_manual_relay(false);
+    } else {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "relay non valido");
+        return ESP_FAIL;
+    }
+
+    httpd_resp_sendstr(req, "OK");
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------ */
 /*  http_server_start / stop                                            */
 /* ------------------------------------------------------------------ */
 
@@ -1068,9 +1456,10 @@ void http_server_start(void) {
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable  = true;
-    config.max_uri_handlers  = 12;
+    config.max_uri_handlers  = 15;
     config.recv_wait_timeout = 30;
     config.send_wait_timeout = 30;
+    config.stack_size        = 8192;   /* default 4096 — aumentato per HTML grande */
 
     if (httpd_start(&server, &config) != ESP_OK) {
         ESP_LOGE(TAG, "Errore avvio server");
@@ -1088,14 +1477,17 @@ void http_server_start(void) {
         { .uri="/schedule",      .method=HTTP_GET,  .handler=schedule_page_handler    },
         { .uri="/api/schedule",  .method=HTTP_GET,  .handler=api_schedule_get_handler },
         { .uri="/api/schedule",  .method=HTTP_POST, .handler=api_schedule_post_handler},
-        { .uri="/config",      .method=HTTP_GET,  .handler=config_page_handler    },
-        { .uri="/api/config",  .method=HTTP_POST, .handler=api_config_post_handler},
+        { .uri="/config",        .method=HTTP_GET,  .handler=config_page_handler      },
+        { .uri="/api/config",        .method=HTTP_POST, .handler=api_config_post_handler  },
+        { .uri="/air",               .method=HTTP_GET,  .handler=air_handler              },
+        { .uri="/api/thermo/mode",   .method=HTTP_POST, .handler=api_thermo_mode_handler  },
+        { .uri="/api/thermo/relay",  .method=HTTP_POST, .handler=api_thermo_relay_handler },
     };
-    for (int i = 0; i < 12; i++) {
+    for (int i = 0; i < 15; i++) {
         httpd_register_uri_handler(server, &uris[i]);
     }
 
-    ESP_LOGI(TAG, "Server HTTP avviato — /monitor  /data  /schedule  /settings  /update");
+    ESP_LOGI(TAG, "Server HTTP avviato — /monitor  /data  /air  /schedule  /config  /update");
 }
 
 void http_server_stop(void) {

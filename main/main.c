@@ -7,6 +7,7 @@
 #include "http_server.h"
 #include "thermostat.h"
 #include "pressure.h"
+#include "air_quality.h"
 
 extern bool wifi_connected;
 
@@ -26,6 +27,7 @@ void app_main(void)
     wifi_init();
     thermostat_init();
     pressure_init();
+    air_quality_init();
 
     char ssid[64]     = {0};
     char password[64] = {0};
@@ -85,7 +87,16 @@ static void sensor_task(void *arg) {
             get_time_str(time_str, sizeof(time_str));
 
             float pres_hpa = (float)(data.pressure / 100.0f);
-            pressure_update(pres_hpa);
+
+            /* Recupera il mese corrente per Zambretti e comfort */
+            time_t now_t = 0;
+            struct tm ti_sensor = {0};
+            time(&now_t);
+            localtime_r(&now_t, &ti_sensor);
+            int cur_month = ti_sensor.tm_mon + 1;   /* 1-12 */
+
+            pressure_update(pres_hpa, cur_month);
+            air_quality_update((float)data.gas_resistance, (float)data.humidity);
 
             http_server_update_data(
                 (float)data.temperature,
@@ -128,14 +139,31 @@ void i2c_scan(void) {
 void time_sync_init(void) {
     setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
     tzset();
+
     esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_setservername(1, "time.cloudflare.com");
+    esp_sntp_setservername(2, "time.google.com");
     esp_sntp_init();
+
+    /* Attesa sincronizzazione: max 60 tentativi × 1s = 60s.
+       Se scade, ri-inizializza SNTP e riprova indefinitamente
+       ogni 30s — l'ora verrà sincronizzata non appena il DNS
+       sarà raggiungibile.                                      */
     int retry = 0;
-    while (sntp_get_sync_status() == SNTP_SYNC_STATUS_RESET && retry++ < 20) {
-        ESP_LOGI("NTP", "Attesa sincronizzazione... (%d/20)", retry);
-        vTaskDelay(pdMS_TO_TICKS(500));
+    const int MAX_RETRY = 60;
+    while (sntp_get_sync_status() == SNTP_SYNC_STATUS_RESET) {
+        ESP_LOGI("NTP", "Attesa sincronizzazione... (%d/%d)", ++retry, MAX_RETRY);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (retry >= MAX_RETRY) {
+            ESP_LOGW("NTP", "Timeout — ri-inizializzo SNTP e riprovo tra 30s");
+            esp_sntp_stop();
+            vTaskDelay(pdMS_TO_TICKS(30000));
+            esp_sntp_init();
+            retry = 0;
+        }
     }
+    ESP_LOGI("NTP", "Ora sincronizzata");
 }
 
 void get_time_str(char *buf, size_t len) {

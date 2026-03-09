@@ -4,7 +4,8 @@ idf_component_register(
             "http_server.c"
             "thermostat.c"
             "pressure.c"
-            "pressure.c"
+            "air_quality.c"
+            "comfort.c"
     INCLUDE_DIRS "."
     PRIV_REQUIRES
 	app_update
