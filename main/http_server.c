@@ -6,6 +6,7 @@
 #include "http_server.h"
 #include "thermostat.h"
 #include "pressure.h"
+#include "esp_timer.h"
 #include "air_quality.h"
 #include "comfort.h"
 #include <sys/time.h>
@@ -39,6 +40,7 @@ static httpd_handle_t server = NULL;
 static SemaphoreHandle_t s_data_mutex = NULL;
 
 static float    s_temp = 0, s_hum = 0, s_pres = 0;
+static bool     s_data_valid = false;   /* true dopo la prima lettura sensore */
 static uint32_t s_gas  = 0;
 static char     s_time[32] = "--:--:--";
 
@@ -52,6 +54,7 @@ void http_server_update_data(float temp, float hum, float pres,
         s_gas  = gas;
         strncpy(s_time, time_str, sizeof(s_time) - 1);
         s_time[sizeof(s_time) - 1] = '\0';
+        s_data_valid = true;   /* prima lettura ricevuta */
         xSemaphoreGive(s_data_mutex);
     }
 }
@@ -162,7 +165,8 @@ static esp_err_t data_handler(httpd_req_t *req) {
 
     float       target  = thermostat_get_target(cur_h, cur_m);
     const char *tlabel  = thermostat_get_label(cur_h, cur_m);
-    bool        heating = thermostat_update(t, cur_h, cur_m);
+    bool        heating = s_data_valid ? thermostat_update(t, cur_h, cur_m)
+                                       : thermostat_get_relay_state();
     const char *stato   = heating ? "FREDDO" : "CALDO";
     thermo_mode_t mode  = thermostat_get_mode();
 
@@ -205,6 +209,7 @@ static esp_err_t data_handler(httpd_req_t *req) {
     snprintf(json, sizeof(json),
         "{"
         "\"time\":\"%s\","
+        "\"uptime_s\":%lld,"
         "\"temperature\":%.2f,"
         "\"humidity\":%.2f,"
         "\"pressure\":%.2f,"
@@ -258,7 +263,7 @@ static esp_err_t data_handler(httpd_req_t *req) {
           "\"label\":\"%s\","
           "\"icon\":\"%s\"}"
         "}",
-        ts, t, h, p, (unsigned)g,
+        ts, (long long)(esp_timer_get_time() / 1000000LL), t, h, p, (unsigned)g,
         tlabel, target_str, stato, heating ? "true" : "false",
         mode == THERMO_MODE_MANUAL ? "manual" : "auto",
         pi.qnh,
@@ -307,7 +312,8 @@ static const char *HTML_MONITOR =
 "body{font-family:'Segoe UI',sans-serif;background:#0d1117;color:#e6edf3;min-height:100vh;"
 "display:flex;flex-direction:column;align-items:center;padding:2rem}"
 "h1{font-size:1.4rem;color:#58a6ff;margin-bottom:0.3rem;letter-spacing:2px;text-transform:uppercase}"
-"#clock{font-size:2.2rem;font-weight:bold;color:#f0f6fc;margin-bottom:2rem;letter-spacing:3px}"
+"#clock{font-size:2.2rem;font-weight:bold;color:#f0f6fc;margin-bottom:0.4rem;letter-spacing:3px}"
+"#uptime{font-size:0.75rem;color:#484f58;margin-bottom:1.6rem;letter-spacing:1px}"
 ".grid{display:grid;grid-template-columns:repeat(2,1fr);gap:1.2rem;width:100%;max-width:480px}"
 ".card{background:#161b22;border:1px solid #30363d;border-radius:14px;padding:1.4rem;"
 "display:flex;flex-direction:column;align-items:center;gap:0.4rem;transition:border-color .3s}"
@@ -414,6 +420,7 @@ static const char *HTML_MONITOR =
 "  <a href='/update'>&#x1F504; OTA</a>"
 "</nav>"
 "<div id='clock'>--:--:--</div>"
+"<div id='uptime'>uptime: --</div>"
 "<div class='grid'>"
 "  <div class='card' id='temp'>"
 "    <span class='icon'>&#x1F321;</span>"
@@ -534,6 +541,19 @@ static const char *HTML_MONITOR =
 "    if(!r.ok){document.getElementById('status').textContent='Errore auth';return;}"
 "    const d=await r.json();"
 "    document.getElementById('clock').textContent  =d.time;"
+"    if(d.uptime_s!==undefined){"
+"      const u=d.uptime_s;"
+"      const dd=Math.floor(u/86400);"
+"      const hh=Math.floor((u%86400)/3600);"
+"      const mm=Math.floor((u%3600)/60);"
+"      const ss=u%60;"
+"      const parts=[];"
+"      if(dd>0)parts.push(dd+'g');"
+"      parts.push(String(hh).padStart(2,'0')+'h');"
+"      parts.push(String(mm).padStart(2,'0')+'m');"
+"      parts.push(String(ss).padStart(2,'0')+'s');"
+"      document.getElementById('uptime').textContent='uptime: '+parts.join(' ');"
+"    }"
 "    document.getElementById('v-temp').textContent =d.temperature.toFixed(1);"
 "    document.getElementById('v-hum').textContent  =d.humidity.toFixed(1);"
 "    if(d.comfort){"
